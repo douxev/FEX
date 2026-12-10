@@ -1,0 +1,122 @@
+# Lima template: run FEX on an Apple Silicon Mac (M1..M5) inside a lightweight
+# Ubuntu 24.04 arm64 VM driven by Apple's Virtualization.framework.
+#
+# FEX is a Linux userspace emulator: it forwards x86 Linux syscalls to an arm64
+# Linux kernel and assumes 4 KiB pages. macOS provides neither (XNU kernel,
+# 16 KiB pages), so FEX runs in a Linux guest whose kernel uses 4 KiB pages.
+#
+# Usage (on the Mac):
+#   brew install lima
+#   limactl start --name=fex --timeout=40m Data/macOS/fex.yaml
+#   limactl shell fex                      # x86/x86-64 Linux binaries now run directly
+#
+# Build another branch of the fork:
+#   limactl start --name=fex --timeout=40m --set '.param.FEX_REF="my-branch"' Data/macOS/fex.yaml
+# Rebuild after pushing new commits:
+#   limactl shell fex sudo fex-rebuild
+#
+# See Data/macOS/README.md for details and limitations.
+
+minimumLimaVersion: "1.0.0"
+
+vmType: vz
+arch: aarch64
+cpus: 8
+memory: 8GiB
+disk: 60GiB
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: aarch64
+
+mounts:
+  - location: "~"
+    writable: false
+  - location: "/tmp/lima"
+    writable: true
+
+# Rosetta stays disabled (Lima default): it would register its own binfmt_misc
+# handler for x86-64 ELF files and take precedence over FEX.
+
+param:
+  FEX_REPO: "https://github.com/douxev/FEX.git"
+  FEX_REF: "main"
+  # RootFS downloaded by FEXRootFSFetcher (x86 userland used by FEX).
+  FEX_ROOTFS_DISTRO: "ubuntu"
+  FEX_ROOTFS_VERSION: "24.04"
+
+provision:
+  # Build and install FEX from source (first boot only; `sudo fex-rebuild` to redo).
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+
+      cat > /usr/local/sbin/fex-rebuild <<EOF
+      #!/bin/bash
+      # Clone or update the FEX sources, then build and install them into /usr.
+      set -eux -o pipefail
+      REPO="\${FEX_REPO:-${PARAM_FEX_REPO}}"
+      REF="\${FEX_REF:-${PARAM_FEX_REF}}"
+      SRC=/opt/fex/src
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y git cmake ninja-build clang lld llvm g++ pkgconf \\
+        python3 python3-setuptools curl squashfs-tools squashfuse erofs-utils fuse3
+      if [ ! -d "\$SRC/.git" ]; then
+        mkdir -p "\$(dirname "\$SRC")"
+        git clone "\$REPO" "\$SRC"
+      fi
+      cd "\$SRC"
+      git remote set-url origin "\$REPO"
+      git fetch origin "\$REF"
+      git checkout --detach FETCH_HEAD
+      # Skip the large prebuilt test-binary submodules: they are only used by the test suites.
+      git submodule update --init --depth 1 \$(git config -f .gitmodules --get-regexp path \\
+        | awk '{print \$2}' | grep -v -E 'fex-(posixtest|gvisor|gcc-target)-')
+      cmake -S . -B build -G Ninja \\
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \\
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \\
+        -DBUILD_FEXCONFIG=OFF -DBUILD_THUNKS=OFF -DBUILD_TESTING=OFF \\
+        -DENABLE_CCACHE=OFF -DENABLE_LTO=ON -DENABLE_ASSERTIONS=OFF
+      ninja -C build
+      ninja -C build install
+      # Registers /usr/lib/binfmt.d/FEX-x86{,_64}.conf with the kernel.
+      systemctl restart systemd-binfmt
+      echo "FEX \$(git rev-parse --short HEAD) installed"
+      EOF
+      chmod 755 /usr/local/sbin/fex-rebuild
+
+      if [ ! -x /usr/bin/FEX ]; then
+        /usr/local/sbin/fex-rebuild
+      fi
+
+  # Fetch the x86 RootFS into ~/.fex-emu (first boot only).
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      if [ -z "$(ls -A ~/.fex-emu/RootFS 2>/dev/null)" ]; then
+        FEXRootFSFetcher -y -x --force-ui=tty \
+          --distro-name="${PARAM_FEX_ROOTFS_DISTRO}" \
+          --distro-version="${PARAM_FEX_ROOTFS_VERSION}"
+      fi
+
+probes:
+  - mode: readiness
+    description: FEX built, installed and RootFS fetched
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      if ! timeout 40m bash -c 'until [ -x /usr/bin/FEX ] && [ -n "$(ls -A ~/.fex-emu/RootFS 2>/dev/null)" ]; do sleep 10; done'; then
+        echo >&2 "FEX is not ready yet (build or RootFS download still running)"
+        exit 1
+      fi
+    hint: |
+      Follow the build with: limactl shell fex sudo tail -f /var/log/cloud-init-output.log
+
+message: |
+  FEX is ready. Open a shell with:
+    limactl shell {{.Name}}
+  then run x86/x86-64 Linux binaries directly, or start an emulated bash with: FEXBash
+  Rebuild after pushing to the fork: limactl shell {{.Name}} sudo fex-rebuild
